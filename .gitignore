@@ -1,0 +1,14 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets / local config — NEVER commit
+.env
+*.local
+
+# Logs / OS
+*.log
+.DS_Store
