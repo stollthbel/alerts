@@ -1,0 +1,227 @@
+//@version=6
+// =============================================================================
+// BRKR MITI  —  Breaker/Mitigation SMT + 4hr PO3 + OTE + Std-Dev targets
+// Alert-only indicator for MNQ. Fires a JSON webhook (alert()) consumed by the
+// FastAPI relay in this repo, which posts a Discord embed.
+//
+// HONEST NOTE: ICT BRKR MITI is discretionary. The rules below are a DETERMINISTIC
+// v1 approximation meant to be TUNED VISUALLY with Bar Replay. Pivots confirm
+// `pivRight` bars late and alerts fire on bar close (barstate.isconfirmed) to avoid
+// intrabar repaint — expect that built-in latency. Treat as alert-assist, not truth.
+// =============================================================================
+indicator("BRKR MITI + PO3/OTE/STDV", overlay = true, max_labels_count = 500, max_lines_count = 500, max_boxes_count = 200)
+
+// ------------------------------- Inputs --------------------------------------
+gC = "Core / SMT"
+corrSym  = input.symbol("CME_MINI:MES1!", "Correlated symbol (SMT)", group = gC)
+pivLeft  = input.int(5,  "Pivot left bars",  minval = 1, group = gC)
+pivRight = input.int(5,  "Pivot right bars (confirmation lag)", minval = 1, group = gC)
+raidWin  = input.int(20, "Raid / distribution lookback (bars)", minval = 2, group = gC)
+useWick  = input.bool(true, "Sweep = wick beyond level (else close beyond)", group = gC)
+
+gP = "4hr Power of Three"
+usePO3    = input.bool(true,  "Use 4hr PO3 bias", group = gP)
+po3Filter = input.bool(true,  "Hard-filter: only alert when aligned with 4hr PO3", group = gP)
+po3Tf     = input.timeframe("240", "PO3 timeframe", group = gP)
+
+gO = "OTE entry"
+useOTE = input.bool(true,  "Entry must tag the OTE zone", group = gO)
+oteLo  = input.float(0.62,  "OTE start", step = 0.001, group = gO)
+oteMid = input.float(0.705, "OTE sweet spot", step = 0.001, group = gO)
+oteHi  = input.float(0.786, "OTE end", step = 0.001, group = gO)
+
+gT = "Targets / stop"
+useFixedStop = input.bool(true, "Fixed-point stop (else structural)", group = gT)
+stopPts = input.float(12.5, "Fixed stop (points)", step = 0.25, group = gT)
+
+gA = "Alerts / draw"
+alertMode = input.string("Both", "Alert on", options = ["Setup", "Entry", "Both"], group = gA)
+drawObj   = input.bool(true, "Draw zones / levels / labels", group = gA)
+secret    = input.string("CHANGE_ME", "Shared secret (paste; not committed)", group = gA)
+
+// -------------------- Detection (runs per symbol context) --------------------
+// Returns recent sweep + distribution flags for whatever symbol it's evaluated on.
+detect() =>
+    ph = ta.pivothigh(high, pivLeft, pivRight)
+    pl = ta.pivotlow(low,  pivLeft, pivRight)
+    var float accHigh = na
+    var float accLow  = na
+    if not na(ph)
+        accHigh := ph
+    if not na(pl)
+        accLow := pl
+    // Manipulation = a single-bar raid of the accumulation level that closes back inside.
+    sweepHiBar = not na(accHigh) and (useWick ? (high > accHigh and close < accHigh) : (close > accHigh and open <= accHigh))
+    sweepLoBar = not na(accLow)  and (useWick ? (low  < accLow  and close > accLow)  : (close < accLow  and open  >= accLow))
+    hiAgo = ta.barssince(sweepHiBar)
+    loAgo = ta.barssince(sweepLoBar)
+    sweptHigh = not na(hiAgo) and hiAgo <= raidWin
+    sweptLow  = not na(loAgo) and loAgo <= raidWin
+    // Distribution = closing through the OPPOSITE accumulation level.
+    distDown = not na(accLow)  and close < accLow
+    distUp   = not na(accHigh) and close > accHigh
+    [sweptHigh, sweptLow, distDown, distUp]
+
+[mSweptHi, mSweptLo, mDistDn, mDistUp] = detect()
+[cSweptHi, cSweptLo, cDistDn, cDistUp] = request.security(corrSym, timeframe.period, detect(), lookahead = barmerge.lookahead_off)
+
+// SMT divergence: both distribute the same way, but exactly ONE raided the level.
+// (one forms a Breaker, the other a Mitigation — the literal BRKR MITI condition)
+smtSell = mDistDn and cDistDn and (mSweptHi != cSweptHi)
+smtBuy  = mDistUp and cDistUp and (mSweptLo != cSweptLo)
+
+// ------------------------------ 4hr PO3 bias ---------------------------------
+po3Bias() =>
+    ph = ta.pivothigh(high, 2, 2)
+    pl = ta.pivotlow(low,  2, 2)
+    var float hi = na
+    var float lo = na
+    if not na(ph)
+        hi := ph
+    if not na(pl)
+        lo := pl
+    judasHi = not na(hi) and high > hi and close < hi   // swept a high then rejected -> bearish
+    judasLo = not na(lo) and low  < lo  and close > lo   // swept a low then rejected  -> bullish
+    var int b = 0
+    b := judasHi ? -1 : judasLo ? 1 : b
+    b
+po3 = usePO3 ? request.security(syminfo.tickerid, po3Tf, po3Bias(), lookahead = barmerge.lookahead_off) : 0
+po3Str = po3 == 1 ? "BULL" : po3 == -1 ? "BEAR" : "NONE"
+
+sellAligned = not usePO3 or po3 == -1
+buyAligned  = not usePO3 or po3 == 1
+sellOK = smtSell and (not po3Filter or sellAligned)
+buyOK  = smtBuy  and (not po3Filter or buyAligned)
+
+// ---------------- Per-setup levels: OTE zone, stop, std-dev ladder -----------
+// Std-dev anchor = the manipulation leg (swing high <-> swing low of the raid window).
+// Level n is anchor0 + n*(anchor1 - anchor0); "-2" = one full range beyond the leg end.
+f_ote(lo, hi, f) => lo + f * (hi - lo)               // retrace level measured from the low
+f_std(a0, a1, n) => a0 + n * (a1 - a0)               // std-dev projection
+
+var bool  sActive = false
+var float sOteL   = na
+var float sOteH   = na
+var float sOte705 = na
+var float sEntry  = na
+var float sStop   = na
+var float sT2     = na
+var float sT25    = na
+var float sT3     = na
+var float sT325   = na
+var float sT4     = na
+
+var bool  bActive = false
+var float bOteL   = na
+var float bOteH   = na
+var float bOte705 = na
+var float bEntry  = na
+var float bStop   = na
+var float bT2     = na
+var float bT25    = na
+var float bT3     = na
+var float bT325   = na
+var float bT4     = na
+
+legHi = ta.highest(high, raidWin)
+legLo = ta.lowest(low,  raidWin)
+rng = legHi - legLo
+
+if sellOK and rng > 0
+    sOteL   := f_ote(legLo, legHi, oteLo)
+    sOte705 := f_ote(legLo, legHi, oteMid)
+    sOteH   := f_ote(legLo, legHi, oteHi)
+    sEntry  := sOte705
+    sStop   := useFixedStop ? sEntry + stopPts : legHi
+    sT2     := f_std(legHi, legLo, 2.0)     // short: 0 at high, 1 at low; project beyond low
+    sT25    := f_std(legHi, legLo, 2.5)
+    sT3     := f_std(legHi, legLo, 3.0)
+    sT325   := f_std(legHi, legLo, 3.25)
+    sT4     := f_std(legHi, legLo, 4.0)
+    sActive := true
+
+if buyOK and rng > 0
+    bOteL   := f_ote(legHi, legLo, oteLo)   // long: measure retrace down from the high
+    bOte705 := f_ote(legHi, legLo, oteMid)
+    bOteH   := f_ote(legHi, legLo, oteHi)
+    bEntry  := bOte705
+    bStop   := useFixedStop ? bEntry - stopPts : legLo
+    bT2     := f_std(legLo, legHi, 2.0)
+    bT25    := f_std(legLo, legHi, 2.5)
+    bT3     := f_std(legLo, legHi, 3.0)
+    bT325   := f_std(legLo, legHi, 3.25)
+    bT4     := f_std(legLo, legHi, 4.0)
+    bActive := true
+
+// OTE zone bounds are unordered (depends on direction); normalize for the "tag" test.
+sZlo = math.min(sOteL, sOteH)
+sZhi = math.max(sOteL, sOteH)
+bZlo = math.min(bOteL, bOteH)
+bZhi = math.max(bOteL, bOteH)
+sInOte = sActive and not na(sZlo) and high >= sZlo and low <= sZhi
+bInOte = bActive and not na(bZlo) and high >= bZlo and low <= bZhi
+
+// ------------------------------- Alert JSON ----------------------------------
+n2(x) => str.tostring(x)
+jb(stage, side, entry, stop, risk, inOte, aligned, oL, oH, o705, t2, t25, t3, t325, t4) =>
+    '{"secret":"' + secret + '","setup":"BRKR_MITI","stage":"' + stage + '","symbol":"' + syminfo.ticker + '","corr":"' + corrSym + '","side":"' + side + '","tf":"' + timeframe.period + '","price":' + n2(close) + ',"entry":' + n2(entry) + ',"stop":' + n2(stop) + ',"risk_pts":' + n2(risk) + ',"po3_bias":"' + po3Str + '","po3_aligned":' + (aligned ? "true" : "false") + ',"in_ote":' + (inOte ? "true" : "false") + ',"ote_low":' + n2(oL) + ',"ote_high":' + n2(oH) + ',"ote_705":' + n2(o705) + ',"t_2":' + n2(t2) + ',"t_25":' + n2(t25) + ',"t_3":' + n2(t3) + ',"t_325":' + n2(t325) + ',"t_4":' + n2(t4) + ',"time":"' + str.format_time(time, "yyyy-MM-dd HH:mm:ss", syminfo.timezone) + '"}'
+
+canSetup = alertMode != "Entry"
+canEntry = alertMode != "Setup"
+sRisk = math.abs(sEntry - sStop)
+bRisk = math.abs(bEntry - bStop)
+
+if barstate.isconfirmed and sellOK and canSetup
+    alert(jb("SETUP", "SELL", sEntry, sStop, sRisk, sInOte, sellAligned, sZlo, sZhi, sOte705, sT2, sT25, sT3, sT325, sT4), alert.freq_once_per_bar_close)
+if barstate.isconfirmed and buyOK and canSetup
+    alert(jb("SETUP", "BUY",  bEntry, bStop, bRisk, bInOte, buyAligned, bZlo, bZhi, bOte705, bT2, bT25, bT3, bT325, bT4), alert.freq_once_per_bar_close)
+
+sEntryFire = sActive and sInOte
+bEntryFire = bActive and bInOte
+if barstate.isconfirmed and sEntryFire and canEntry
+    alert(jb("ENTRY", "SELL", sEntry, sStop, sRisk, true, sellAligned, sZlo, sZhi, sOte705, sT2, sT25, sT3, sT325, sT4), alert.freq_once_per_bar_close)
+    sActive := false
+if barstate.isconfirmed and bEntryFire and canEntry
+    alert(jb("ENTRY", "BUY",  bEntry, bStop, bRisk, true, buyAligned, bZlo, bZhi, bOte705, bT2, bT25, bT3, bT325, bT4), alert.freq_once_per_bar_close)
+    bActive := false
+
+// ------------------------------- Drawing -------------------------------------
+var box  sBox = na
+var line sL2  = na
+var line sL25 = na
+var line sL3  = na
+var line sL4  = na
+var box  bBox = na
+var line bL2  = na
+var line bL25 = na
+var line bL3  = na
+var line bL4  = na
+
+if drawObj and sellOK and rng > 0
+    box.delete(sBox)
+    sBox := box.new(bar_index, sZhi, bar_index + raidWin, sZlo, border_color = color.red, bgcolor = color.new(color.red, 85))
+    line.delete(sL2)
+    line.delete(sL25)
+    line.delete(sL3)
+    line.delete(sL4)
+    sL2  := line.new(bar_index, sT2,  bar_index + raidWin, sT2,  color = color.red, style = line.style_dashed)
+    sL25 := line.new(bar_index, sT25, bar_index + raidWin, sT25, color = color.new(color.red, 40))
+    sL3  := line.new(bar_index, sT3,  bar_index + raidWin, sT3,  color = color.new(color.red, 60))
+    sL4  := line.new(bar_index, sT4,  bar_index + raidWin, sT4,  color = color.new(color.red, 70))
+    label.new(bar_index, sZhi, "BRKR MITI SELL\nPO3 " + po3Str, color = color.red, textcolor = color.white, style = label.style_label_down, size = size.small)
+
+if drawObj and buyOK and rng > 0
+    box.delete(bBox)
+    bBox := box.new(bar_index, bZhi, bar_index + raidWin, bZlo, border_color = color.green, bgcolor = color.new(color.green, 85))
+    line.delete(bL2)
+    line.delete(bL25)
+    line.delete(bL3)
+    line.delete(bL4)
+    bL2  := line.new(bar_index, bT2,  bar_index + raidWin, bT2,  color = color.green, style = line.style_dashed)
+    bL25 := line.new(bar_index, bT25, bar_index + raidWin, bT25, color = color.new(color.green, 40))
+    bL3  := line.new(bar_index, bT3,  bar_index + raidWin, bT3,  color = color.new(color.green, 60))
+    bL4  := line.new(bar_index, bT4,  bar_index + raidWin, bT4,  color = color.new(color.green, 70))
+    label.new(bar_index, bZlo, "BRKR MITI BUY\nPO3 " + po3Str, color = color.green, textcolor = color.white, style = label.style_label_up, size = size.small)
+
+plotshape(drawObj and sEntryFire, "SELL entry", style = shape.triangledown, location = location.abovebar, color = color.red, size = size.tiny)
+plotshape(drawObj and bEntryFire, "BUY entry",  style = shape.triangleup,   location = location.belowbar, color = color.green, size = size.tiny)
